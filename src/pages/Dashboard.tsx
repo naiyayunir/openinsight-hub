@@ -3,7 +3,7 @@ import { parseCSV } from "@/lib/csvParser";
 import { loadSampleData } from "@/lib/sampleData";
 import { calculateAssigneeMetrics, calculateEnhancedMetrics, calculateFunctionMetrics, applyFilters } from "@/lib/metrics";
 import { ParsedTicket, Filters, FunctionType, Thresholds } from "@/types/openproject";
-import { loadThresholds, saveThresholds } from "@/lib/thresholds";
+// Removed localStorage threshold imports - now using server-based thresholds
 import { generateAlerts } from "@/lib/alerts";
 import { FUNCTIONS } from "@/lib/constants";
 import { FilterSidebar } from "@/components/Dashboard/FilterSidebar";
@@ -12,9 +12,10 @@ import { FunctionPerformance } from "@/components/Dashboard/FunctionPerformance"
 import { TopContributors } from "@/components/Dashboard/TopContributors";
 import { AlertsBar } from "@/components/Dashboard/AlertsBar";
 import { Heatmap, type HeatmapDatum } from "@/components/Dashboard/Heatmap";
+import { FeatureTimeline } from "@/components/Dashboard/FeatureTimeline";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { FileDown, RefreshCw, Settings, LogIn, Download, X } from "lucide-react";
+import { FileDown, RefreshCw, Settings, LogIn, Download, X, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { BrandLogo } from "@/components/ui/brand-logo";
@@ -30,54 +31,111 @@ const Dashboard = () => {
   const [username, setUsername] = useState<string>("");
   const [tickets, setTickets] = useState<ParsedTicket[]>([]);
   const [filters, setFilters] = useState<Filters>({
-    selectedFunctions: [],
-    selectedProjects: [],
+    searchAssignee: "",
+    selectedProject: null,
+    selectedFunction: null,
     selectedSprints: [],
     timePeriod: "all",
     includeAllStatuses: false,
   });
-  const [thresholds, setThresholds] = useState<Thresholds>(loadThresholds());
+  const [thresholds, setThresholds] = useState<Thresholds>(() => {
+    // Initialize with default thresholds, will be updated from server
+    return {
+      topPerformerZ: 1.0,
+      lowPerformerZ: -1.0,
+      highBugRate: 0.25,
+      highReviseRate: 0.20,
+      overloadedMultiplier: 1.3,
+      underutilizedMultiplier: 0.6,
+      storyPointsWeight: 0.5,
+      ticketCountWeight: 0.25,
+      projectVarietyWeight: 0.25,
+      reviseRatePenalty: 0.8,
+      bugRatePenalty: 0.5,
+      underutilizedThreshold: 0.6,
+      activeWeeksThreshold: 0.7,
+    };
+  });
   const [showLogin, setShowLogin] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [lastRefresh, setLastRefresh] = useState<number>(Date.now());
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  // Function to refresh data from server
+  const refreshData = async () => {
+    setIsRefreshing(true);
+    try {
+      const serverData = await fetchData();
+      
+      if (serverData.tickets && serverData.tickets.length > 0) {
+        // Transform API data to match ParsedTicket interface
+        const transformedTickets = serverData.tickets.map((ticket: any, index: number) => ({
+          id: ticket.id || `TICKET-${index + 1}`,
+          title: ticket.title || ticket.subject || `Ticket ${index + 1}`,
+          assignee: ticket.assignee,
+          function: ticket.function as FunctionType,
+          status: ticket.status,
+          storyPoints: ticket.storyPoints,
+          type: ticket.type,
+          project: ticket.project,
+          sprintClosed: ticket.sprintClosed,
+          createdDate: new Date(ticket.createdDate),
+          closedDate: ticket.closedDate ? new Date(ticket.closedDate) : null,
+          subject: ticket.subject,
+          isBug: ticket.isBug || false,
+          isRevise: ticket.isRevise || false,
+          cycleDays: ticket.cycleDays || null,
+          normalizedType: ticket.normalizedType === "Other" && ticket.type?.toLowerCase().includes("story") 
+            ? "Feature" 
+            : ticket.normalizedType || "Other",
+          severity: ticket.severity || "Medium"
+        }));
+        setTickets(transformedTickets);
+      } else {
+        // Load sample data if no data exists on server
+        const sampleData = loadSampleData();
+        setTickets(sampleData);
+        // Save sample data to server
+        await saveDataToAPI({ tickets: sampleData });
+      }
+      
+      if (serverData.filters) {
+        setFilters(serverData.filters);
+      }
+      
+      if (serverData.thresholds) {
+        setThresholds(serverData.thresholds);
+      }
+      
+      setLastRefresh(Date.now());
+    } catch (error) {
+      console.error('Failed to load data from server:', error);
+      // Fallback to sample data
+      const sampleData = loadSampleData();
+      setTickets(sampleData);
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   // Load persisted data on mount
   useEffect(() => {
-    const loadDataFromServer = async () => {
-      try {
-        const serverData = await fetchData();
-        
-        if (serverData.tickets && serverData.tickets.length > 0) {
-          setTickets(serverData.tickets);
-        } else {
-          // Load sample data if no data exists on server
-          const sampleData = loadSampleData();
-          setTickets(sampleData);
-          // Save sample data to server
-          await saveDataToAPI({ tickets: sampleData });
-        }
-        
-        if (serverData.filters) {
-          setFilters(serverData.filters);
-        }
-        
-        if (serverData.thresholds) {
-          setThresholds(serverData.thresholds);
-        }
-      } catch (error) {
-        console.error('Failed to load data from server:', error);
-        // Fallback to sample data
-        const sampleData = loadSampleData();
-        setTickets(sampleData);
-      }
+    refreshData();
 
-      // Check authentication and user role
-      if (isAuthenticated()) {
-        setUserRole(getUserRole());
-        setUsername(localStorage.getItem('teamlight_username') || '');
-      }
-    };
+    // Check authentication and user role
+    if (isAuthenticated()) {
+      setUserRole(getUserRole());
+      setUsername(localStorage.getItem('teamlight_username') || '');
+    }
+  }, []);
 
-    loadDataFromServer();
+  // Periodic refresh to check for threshold updates (every 30 seconds)
+  useEffect(() => {
+    const interval = setInterval(() => {
+      refreshData();
+    }, 30000); // 30 seconds
+
+    return () => clearInterval(interval);
   }, []);
 
   // Save data when it changes
@@ -271,8 +329,9 @@ const Dashboard = () => {
   const handleReset = () => {
     setTickets([]);
     setFilters({
-      selectedFunctions: [],
-      selectedProjects: [],
+      searchAssignee: "",
+      selectedProject: null,
+      selectedFunction: null,
       selectedSprints: [],
       timePeriod: "all",
       includeAllStatuses: false,
@@ -313,10 +372,11 @@ const Dashboard = () => {
         functionMetrics,
         kpiData,
         dateRange: filters.timePeriod === "all" ? "All Time" : 
-                  filters.timePeriod === "1q" ? "Last 1Q" :
-                  filters.timePeriod === "2q" ? "Last 2Q" :
-                  filters.timePeriod === "3q" ? "Last 3Q" :
-                  filters.timePeriod === "4q" ? "Last 4Q" : "All Time"
+                  filters.timePeriod === "Q1" ? "Q1 (Jan - Mar)" :
+                  filters.timePeriod === "Q2" ? "Q2 (Apr - Jun)" :
+                  filters.timePeriod === "Q3" ? "Q3 (Jul - Sep)" :
+                  filters.timePeriod === "Q4" ? "Q4 (Oct - Dec)" :
+                  filters.timePeriod === "current_year" ? "Current Year" : "All Time"
       };
       
       console.log("PDF Data:", pdfData); // Debug log
@@ -347,11 +407,29 @@ const Dashboard = () => {
                 <h1 className="text-2xl font-bold bg-gradient-to-r from-primary to-accent bg-clip-text text-transparent">
                   TeamLight
                 </h1>
-                <p className="text-sm text-muted-foreground">Team Performance Analytics</p>
+                <p className="text-sm text-muted-foreground">
+                  Team Performance Analytics
+                  {lastRefresh && (
+                    <span className="ml-2 text-xs">
+                      • Last updated: {new Date(lastRefresh).toLocaleTimeString()}
+                    </span>
+                  )}
+                </p>
               </div>
             </div>
             
             <div className="flex items-center gap-3">
+              <Button
+                variant="outline"
+                onClick={refreshData}
+                className="gap-2"
+                title="Refresh data from server"
+                disabled={isRefreshing}
+              >
+                <RotateCcw className={`h-4 w-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+                {isRefreshing ? 'Refreshing...' : 'Refresh'}
+              </Button>
+              
               <Button
                 variant="outline"
                 onClick={handleExportPDF}
@@ -409,15 +487,10 @@ const Dashboard = () => {
           {/* Sidebar */}
           <div className="lg:col-span-1">
             <FilterSidebar
-              functions={FUNCTIONS}
               projects={projects}
               sprints={sprints}
               filters={filters}
               onFiltersChange={setFilters}
-              onFileUpload={handleFileUpload}
-              onLoadSample={handleLoadSample}
-              onReset={handleReset}
-              isAdmin={isAdmin}
             />
           </div>
 
@@ -430,10 +503,11 @@ const Dashboard = () => {
                   <Button variant="outline" className="gap-2">
                     <FileDown className="h-4 w-4" />
                     {filters.timePeriod === "all" ? "All Time" : 
-                     filters.timePeriod === "1q" ? "Last 1Q" :
-                     filters.timePeriod === "2q" ? "Last 2Q" :
-                     filters.timePeriod === "3q" ? "Last 3Q" :
-                     filters.timePeriod === "4q" ? "Last 4Q" : "All Time"}
+                     filters.timePeriod === "Q1" ? "Q1 (Jan - Mar)" :
+                     filters.timePeriod === "Q2" ? "Q2 (Apr - Jun)" :
+                     filters.timePeriod === "Q3" ? "Q3 (Jul - Sep)" :
+                     filters.timePeriod === "Q4" ? "Q4 (Oct - Dec)" :
+                     filters.timePeriod === "current_year" ? "Current Year" : "All Time"}
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
@@ -444,10 +518,11 @@ const Dashboard = () => {
                     onValueChange={handleTimePeriodChange}
                   >
                     <DropdownMenuRadioItem value="all">All Time</DropdownMenuRadioItem>
-                    <DropdownMenuRadioItem value="1q">Last 1Q</DropdownMenuRadioItem>
-                    <DropdownMenuRadioItem value="2q">Last 2Q</DropdownMenuRadioItem>
-                    <DropdownMenuRadioItem value="3q">Last 3Q</DropdownMenuRadioItem>
-                    <DropdownMenuRadioItem value="4q">Last 4Q</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="Q1">Q1 (Jan - Mar)</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="Q2">Q2 (Apr - Jun)</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="Q3">Q3 (Jul - Sep)</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="Q4">Q4 (Oct - Dec)</DropdownMenuRadioItem>
+                    <DropdownMenuRadioItem value="current_year">Current Year</DropdownMenuRadioItem>
                   </DropdownMenuRadioGroup>
                 </DropdownMenuContent>
               </DropdownMenu>
@@ -469,6 +544,11 @@ const Dashboard = () => {
 
             <div className="mt-6">
               <Heatmap data={heatmapData} title="Project × Sprint Heatmap" />
+            </div>
+
+            {/* Feature Timeline */}
+            <div className="mt-6">
+              <FeatureTimeline tickets={filteredTickets} timePeriod={filters.timePeriod} />
             </div>
           </div>
         </div>
