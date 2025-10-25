@@ -143,23 +143,33 @@ Clone this repo and work locally. Pushed changes will be reflected in Lovable.
 
 ### Quick Start with Docker
 
-The easiest way to deploy TeamLight is using Docker Compose:
+The easiest way to deploy TeamLight is using Docker Compose (full-stack):
 
 ```bash
 # Clone the repository
 git clone <your-repo-url>
 cd openinsight-hub
 
-# Deploy with Docker Compose
+# Deploy with Docker Compose (frontend + backend)
 docker-compose up -d
 
 # Access the application
-# Open http://localhost:3001 in your browser
+# Frontend: http://localhost (port 80)
+# Backend API: http://localhost:3001/api
 ```
 
 ### Default Credentials
 - **Admin**: `admin` / `Admin124$`
 - **User**: `user` / `user`
+
+### Environment Configuration
+The application uses environment variables for configuration:
+
+- **`VITE_API_BASE_URL`**: Frontend API endpoint (default: `http://10.110.11.37:3001/api`)
+- **`ADMIN_USERNAME`**: Admin username (default: `admin`)
+- **`ADMIN_PASSWORD`**: Admin password (default: `Admin124$`)
+- **`USER_USERNAME`**: User username (default: `user`)
+- **`USER_PASSWORD`**: User password (default: `user`)
 
 ### Production Deployment
 

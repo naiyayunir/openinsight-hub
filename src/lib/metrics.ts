@@ -1,4 +1,4 @@
-import { ParsedTicket, AssigneeMetrics, FunctionMetrics, FunctionType, Thresholds } from "@/types/openproject";
+import { ParsedTicket, AssigneeMetrics, FunctionMetrics, FunctionType, Thresholds, FeatureContribution } from "@/types/openproject";
 
 // Helper function to calculate Z-score for any metric
 const calculateZScore = (values: number[], value: number): number => {
@@ -41,9 +41,74 @@ const getWeekNumber = (date: Date): number => {
   return Math.ceil((((d.getTime() - yearStart.getTime()) / 86400000) + 1) / 7);
 };
 
+// Helper function to get feature contributions for an assignee
+const getFeatureContributions = (tickets: ParsedTicket[], assignee: string): FeatureContribution[] => {
+  // Track which FEATURE-level tickets this user contributed to
+  const featureSet = new Set<string>();
+  
+  // Find all tickets assigned to this user
+  const assigneeTickets = tickets.filter((t) => t.assignee === assignee);
+  
+  // Collect unique FEATURE IDs (from child tickets' parentId or if user is on FEATURE itself)
+  assigneeTickets.forEach(ticket => {
+    if (ticket.parentId) {
+      // This is a child ticket (User Story, Bug, etc.) - track its parent FEATURE
+      featureSet.add(ticket.parentId);
+    } else if (ticket.normalizedType === "Feature") {
+      // This user worked on the FEATURE ticket itself
+      featureSet.add(ticket.id);
+    }
+  });
+  
+  // Now build the contribution list from unique FEATURE-level tickets
+  // Use a Map to group by feature NAME (to combine duplicates)
+  const contributionMap = new Map<string, FeatureContribution>();
+  
+  featureSet.forEach(featureId => {
+    // Find the FEATURE ticket (normalizedType === "Feature" and no parentId)
+    const parentFeature = tickets.find(t => 
+      t.id === featureId && 
+      !t.parentId && 
+      t.normalizedType === "Feature"
+    );
+    
+    if (!parentFeature) {
+      console.warn(`⚠️  FEATURE ${featureId} not found in tickets (user: ${assignee})`);
+      return;
+    }
+    
+    // Calculate total story points from this user's work on child tickets ONLY
+    // (User Story, Bug, etc. under this FEATURE)
+    const userChildWork = tickets.filter(t => 
+      t.assignee === assignee && 
+      t.parentId === featureId
+    );
+    
+    const totalSP = userChildWork.reduce((sum, t) => sum + t.storyPoints, 0);
+    
+    const featureName = parentFeature.title.trim();
+    
+    // Group by feature name - if same name exists, sum the story points
+    if (contributionMap.has(featureName)) {
+      const existing = contributionMap.get(featureName)!;
+      existing.storyPoints += totalSP;
+    } else {
+      contributionMap.set(featureName, {
+        featureId,
+        featureName,
+        storyPoints: totalSP,
+        project: parentFeature.project,
+      });
+    }
+  });
+  
+  return Array.from(contributionMap.values());
+};
+
 export const calculateAssigneeMetrics = (
   tickets: ParsedTicket[],
-  assignee: string
+  assignee: string,
+  allTickets?: ParsedTicket[] // Optional: use for feature contributions to avoid filter impact
 ): Omit<AssigneeMetrics, "zScore" | "performanceScore" | "utilizationIndex" | "flags"> => {
   const assigneeTickets = tickets.filter((t) => t.assignee === assignee);
   const closedTickets = assigneeTickets.filter((t) => t.status === "Closed");
@@ -73,6 +138,15 @@ export const calculateAssigneeMetrics = (
   
   // Calculate active weeks
   const activeWeeks = calculateActiveWeeks(closedTickets);
+  
+  // Calculate feature contributions from ALL tickets (not filtered) to show true feature count
+  const ticketsForFeatures = allTickets || tickets;
+  const featureContributions = getFeatureContributions(ticketsForFeatures, assignee);
+  const featureCount = featureContributions.length;
+  
+  if (featureContributions.length > 0) {
+    console.log(`${assignee}: featureCount=${featureCount}, contributions:`, featureContributions.map(f => f.featureName));
+  }
 
   return {
     assignee,
@@ -89,7 +163,103 @@ export const calculateAssigneeMetrics = (
     projectVariety,
     effectiveStoryPoints,
     activeWeeks,
+    featureContributions,
+    featureCount,
   };
+};
+
+/**
+ * Calculate utilization index using improved methodology:
+ * Option C: Capacity-Based with 90th Percentile
+ * 
+ * 1. Calculate average SP per sprint for each person
+ * 2. Take 90th percentile (not max) as peak capacity per sprint
+ * 3. Function baseline = MEDIAN of all 90th percentiles in function
+ * 4. Utilization = (Average Sprint SP × Multiplier) / Function Baseline × 100%
+ */
+const calculateUtilizationIndex = (
+  tickets: ParsedTicket[],
+  assignee: string,
+  functionBaseline: number
+): number => {
+  const assigneeTickets = tickets.filter(
+    (t) => t.assignee === assignee && t.status === "Closed" && t.sprintClosed
+  );
+  
+  if (assigneeTickets.length === 0) return 0;
+  
+  // Group tickets by sprint and calculate SP per sprint
+  const sprintMap = new Map<string, number>();
+  assigneeTickets.forEach(ticket => {
+    const sprint = ticket.sprintClosed;
+    sprintMap.set(sprint, (sprintMap.get(sprint) || 0) + ticket.storyPoints);
+  });
+  
+  if (sprintMap.size === 0) return 0;
+  
+  // Calculate average SP per sprint
+  const sprintTotals = Array.from(sprintMap.values());
+  const avgSprintSP = sprintTotals.reduce((a, b) => a + b, 0) / sprintTotals.length;
+  
+  // Get the assignee's multiplier (use first ticket's multiplier)
+  const multiplier = assigneeTickets[0]?.multiplier || 1.0;
+  
+  // Calculate utilization: (Average Sprint SP × Multiplier) / Function Baseline × 100%
+  if (functionBaseline === 0) return 0;
+  
+  const utilization = (avgSprintSP * multiplier) / functionBaseline;
+  
+  // Return as percentage (can exceed 100% for over-utilized)
+  return utilization;
+};
+
+/**
+ * Calculate function baseline capacity using 90th percentile approach
+ * Returns median of all 90th percentiles within a function
+ */
+const calculateFunctionBaseline = (
+  tickets: ParsedTicket[],
+  func: FunctionType
+): number => {
+  const funcTickets = tickets.filter(
+    (t) => t.function === func && t.status === "Closed" && t.sprintClosed
+  );
+  
+  if (funcTickets.length === 0) return 1; // Avoid division by zero
+  
+  // Group by assignee
+  const assigneeMap = new Map<string, Map<string, number>>();
+  funcTickets.forEach(ticket => {
+    if (!assigneeMap.has(ticket.assignee)) {
+      assigneeMap.set(ticket.assignee, new Map());
+    }
+    const sprintMap = assigneeMap.get(ticket.assignee)!;
+    const sprint = ticket.sprintClosed;
+    sprintMap.set(sprint, (sprintMap.get(sprint) || 0) + ticket.storyPoints);
+  });
+  
+  // Calculate 90th percentile for each assignee
+  const percentile90s: number[] = [];
+  assigneeMap.forEach((sprintMap, assignee) => {
+    const sprintTotals = Array.from(sprintMap.values()).sort((a, b) => a - b);
+    if (sprintTotals.length > 0) {
+      // Calculate 90th percentile
+      const index = Math.floor(sprintTotals.length * 0.9);
+      const p90 = sprintTotals[Math.min(index, sprintTotals.length - 1)];
+      percentile90s.push(p90);
+    }
+  });
+  
+  if (percentile90s.length === 0) return 1;
+  
+  // Return median of all 90th percentiles
+  const sorted = percentile90s.sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 === 0
+    ? (sorted[mid - 1] + sorted[mid]) / 2
+    : sorted[mid];
+  
+  return median;
 };
 
 // Enhanced performance scoring with holistic metrics
@@ -117,7 +287,16 @@ export const calculateEnhancedMetrics = (
     functionGroups.get(metric.function)!.push(metric);
   });
   
-  // Calculate function medians and averages
+  // Calculate function baselines using 90th percentile methodology
+  const functionBaselines = new Map<FunctionType, number>();
+  const FUNCTIONS: FunctionType[] = ["BE", "FE", "QA", "DESIGNER", "PRODUCT", "INFRA", "BUSINESS SUPPORT", "RESEARCHER", "FOUNDRY", "UX WRITER"];
+  FUNCTIONS.forEach(func => {
+    const baseline = calculateFunctionBaseline(tickets, func);
+    functionBaselines.set(func, baseline);
+    console.log(`📊 Function ${func} baseline: ${baseline.toFixed(2)} SP`);
+  });
+  
+  // Keep function stats for backward compatibility with other features
   const functionStats = new Map<string, { medianSP: number, avgActiveWeeks: number }>();
   functionGroups.forEach((funcMetrics, func) => {
     const spValues = funcMetrics.map(m => m.effectiveStoryPoints).sort((a, b) => a - b);
@@ -138,52 +317,18 @@ export const calculateEnhancedMetrics = (
     const bugPenalty = Math.max(0.1, 1 - (m.bugRateClosed * (thresholds.bugRatePenalty || 0.5)));
     const performanceScore = isNaN(baseScore * revisePenalty * bugPenalty) ? 0 : baseScore * revisePenalty * bugPenalty;
     
-    // Calculate enhanced utilization index considering multiple factors
-    const funcStats = functionStats.get(m.function);
-    let utilizationIndex = 0;
-    if (funcStats && funcStats.medianSP > 0) {
-      // Factor 1: Story Points relative to function median (40% weight)
-      const spFactor = Math.min(1, m.effectiveStoryPoints / funcStats.medianSP);
-      
-      // Factor 2: Ticket count relative to function average (25% weight)
-      const funcTicketCounts = functionGroups.get(m.function)?.map(fm => fm.totalClosedTickets) || [];
-      const avgTickets = funcTicketCounts.reduce((sum, tc) => sum + tc, 0) / funcTicketCounts.length;
-      const ticketFactor = avgTickets > 0 ? Math.min(1, m.totalClosedTickets / avgTickets) : 0;
-      
-      // Factor 3: Project variety relative to function average (20% weight)
-      const funcProjectVarieties = functionGroups.get(m.function)?.map(fm => fm.projectVariety) || [];
-      const avgProjects = funcProjectVarieties.reduce((sum, pv) => sum + pv, 0) / funcProjectVarieties.length;
-      const projectFactor = avgProjects > 0 ? Math.min(1, m.projectVariety / avgProjects) : 0;
-      
-      // Factor 4: Active weeks relative to function average (10% weight)
-      const funcActiveWeeks = functionGroups.get(m.function)?.map(fm => fm.activeWeeks) || [];
-      const avgActiveWeeks = funcActiveWeeks.reduce((sum, aw) => sum + aw, 0) / funcActiveWeeks.length;
-      const weeksFactor = avgActiveWeeks > 0 ? Math.min(1, m.activeWeeks / avgActiveWeeks) : 0;
-      
-      // Factor 5: Heatmap density (activity consistency) (15% weight)
-      const userTickets = tickets.filter(t => t.assignee === m.assignee && t.status === "Closed");
-      const sprintActivity = new Map<string, number>();
-      userTickets.forEach(ticket => {
-        if (ticket.sprintClosed) {
-          sprintActivity.set(ticket.sprintClosed, (sprintActivity.get(ticket.sprintClosed) || 0) + 1);
-        }
-      });
-      const activeSprints = sprintActivity.size;
-      const totalSprints = new Set(tickets.map(t => t.sprintClosed).filter(Boolean)).size;
-      const heatmapDensity = totalSprints > 0 ? activeSprints / totalSprints : 0;
-      
-      // Weighted combination of all factors
-      utilizationIndex = (
-        spFactor * 0.4 +
-        ticketFactor * 0.25 +
-        projectFactor * 0.2 +
-        weeksFactor * 0.1 +
-        heatmapDensity * 0.15
-      );
-    }
+    // Calculate NEW utilization index using Option C methodology
+    // Utilization = (Average Sprint SP × Multiplier) / Function Baseline × 100%
+    const functionBaseline = functionBaselines.get(m.function as FunctionType) || 1;
+    const utilizationIndex = calculateUtilizationIndex(tickets, m.assignee, functionBaseline);
+    
+    console.log(`👤 ${m.assignee} (${m.function}): Utilization = ${(utilizationIndex * 100).toFixed(1)}%`);
     
     // Determine flags based on function-relative performance and utilization
     const flags: string[] = [];
+    
+    // Get function stats for this assignee's function
+    const funcStats = functionStats.get(m.function);
     
     // Get function-specific performance scores for comparison
     const funcMetrics = functionGroups.get(m.function) || [];
@@ -205,12 +350,12 @@ export const calculateEnhancedMetrics = (
       const funcMean = funcPerformanceScores.reduce((sum, score) => sum + score, 0) / funcPerformanceScores.length;
       const funcStd = Math.sqrt(funcPerformanceScores.reduce((sum, score) => sum + Math.pow(score - funcMean, 2), 0) / funcPerformanceScores.length);
       
-      // Function-relative thresholds
-      const funcTopThreshold = funcMean + (funcStd * 0.8); // Top 20% within function
-      const funcLowThreshold = funcMean - (funcStd * 0.8); // Bottom 20% within function
+      // Calculate function-relative Z-score for this assignee's performance score
+      const performanceZScore = funcStd > 0 ? (performanceScore - funcMean) / funcStd : 0;
       
-      if (performanceScore > funcTopThreshold) flags.push("top_performer");
-      if (performanceScore < funcLowThreshold) flags.push("low_performer");
+      // Use configured thresholds for top/low performer detection
+      if (performanceZScore >= thresholds.topPerformerZ) flags.push("top_performer");
+      if (performanceZScore <= thresholds.lowPerformerZ) flags.push("low_performer");
     }
     
     if (m.bugRateClosed > thresholds.highBugRate) flags.push("high_bug_rate");
@@ -323,15 +468,40 @@ export const applyFilters = (tickets: ParsedTicket[], filters: any): ParsedTicke
   }
 
   if (filters.timePeriod !== "all") {
-    const quarters: { [key: string]: number } = { "1q": 3, "2q": 6, "3q": 9, "4q": 12 };
-    const monthsAgo = quarters[filters.timePeriod];
-    const cutoffDate = new Date();
-    cutoffDate.setMonth(cutoffDate.getMonth() - monthsAgo);
+    // Get the year from the actual data instead of current year
+    const dataYear = filtered.length > 0 && filtered[0].closedDate 
+      ? filtered[0].closedDate.getFullYear() 
+      : new Date().getFullYear();
+    
+    let startDate: Date;
+    let endDate: Date;
+    
+    if (filters.timePeriod === "current_year") {
+      startDate = new Date(dataYear, 0, 1); // January 1st
+      endDate = new Date(dataYear, 11, 31); // December 31st
+    } else {
+      // Quarterly filtering
+      const quarterMap = {
+        "Q1": { start: 0, end: 2 },   // Jan-Mar
+        "Q2": { start: 3, end: 5 },   // Apr-Jun
+        "Q3": { start: 6, end: 8 },   // Jul-Sep
+        "Q4": { start: 9, end: 11 }   // Oct-Dec
+      };
+      
+      const quarter = quarterMap[filters.timePeriod as keyof typeof quarterMap];
+      
+      // Check if quarter exists, if not, skip filtering
+      if (!quarter) {
+        return filtered;
+      }
+      
+      startDate = new Date(dataYear, quarter.start, 1);
+      endDate = new Date(dataYear, quarter.end + 1, 0); // Last day of the quarter
+    }
 
     filtered = filtered.filter((t) => {
-      if (!t.createdDate) return false;
-      const ticketDate = t.createdDate instanceof Date ? t.createdDate : new Date(t.createdDate);
-      return !isNaN(ticketDate.getTime()) && ticketDate >= cutoffDate;
+      if (!t.closedDate) return false;
+      return t.closedDate >= startDate && t.closedDate <= endDate;
     });
   }
 
